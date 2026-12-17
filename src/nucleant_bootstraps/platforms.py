@@ -1,7 +1,7 @@
 """Python packaging platforms (pip ``--python-platform`` + per-slice site_packages).
 
-Part of the Python layer: transferred from ksp-bootstraps, used only when a
-project enables Python (disabled for now).
+Part of the Python layer, from ksp-bootstraps: used only when a project
+enables Python (``[python] enabled = true``).
 """
 
 

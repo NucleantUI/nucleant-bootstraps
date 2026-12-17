@@ -1,8 +1,9 @@
-"""The Python layer, carried over from ksp-bootstraps and switched off.
+"""The Python layer, carried over from ksp-bootstraps.
 
-NucleantUI apps are pure Swift for now. These modules keep what the kivy-era
-bootstraps did for embedded CPython — site-packages platforms, XcodeGen build
-phases that install ``site_packages`` and the stdlib — so the layer can come
-back on top of NucleantUI without being rewritten. Nothing imports them unless
-a project's config reports ``python_enabled``.
+A NucleantUI app is pure Swift unless its nucleant.toml says ``[python]
+enabled = true``; then it bundles CPython. These modules are what the
+bootstraps need for that on Apple platforms — the XcodeGen build phases that
+install the standard library and ``site_packages`` into the app and sign
+them. Nothing imports them unless a project's config reports
+``python_enabled``.
 """

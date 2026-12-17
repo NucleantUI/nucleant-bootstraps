@@ -204,7 +204,7 @@ class NucleantTomlProtocol(Protocol):
 
     @property
     def python_enabled(self) -> bool:
-        """Whether the (transferred, not yet enabled) Python layer is on."""
+        """Whether the app bundles Python (``[python] enabled = true``)."""
         ...
 
     @property
