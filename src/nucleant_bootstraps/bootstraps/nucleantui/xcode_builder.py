@@ -8,6 +8,12 @@ project's own Package.swift (read back with ``swift package dump-package``) —
 the shape of NucleantUI's own ``Examples/xcode/project.yml``. Its ``@main …: NucleantApp``
 is the entry point on both platforms; UIKit's scene manifest without a delegate
 class lets NucleantUI's launch delegate answer.
+
+Python is optional (nucleant.toml ``[python] enabled = true``). The app target
+then also links and embeds ``Frameworks/Python.xcframework`` — the Python
+library every package of the build links against — and its build phases put the
+standard library and the project's packages into the app
+(``_python_dependencies``, ``_python_build_phases``).
 """
 
 from __future__ import annotations
@@ -223,10 +229,12 @@ class NucleantUIXcodeBuilder:
             "platform": "auto",
             "supportedDestinations": destinations,
             "sources": [{"path": self._rel(app.path)}, {"path": "Support/BundleModule.swift"}]
-            + ([{"path": "Support/PackageResources.swift"}] if app.embedded else []),
+            + ([{"path": "Support/PackageResources.swift"}] if app.embedded else [])
+            + (self._python_sources() if self.config.python_enabled else []),
             "dependencies": [
                 {"package": package, "product": product} for product, package in app.products
-            ],
+            ]
+            + (self._python_dependencies() if self.config.python_enabled else []),
             "settings": {"base": settings},
             "info": {"path": "Support/Info.plist", "properties": info},
             "scheme": {"testTargets": [], "gatherCoverageData": False},
@@ -238,6 +246,8 @@ class NucleantUIXcodeBuilder:
             }
 
         post_scripts = []
+        if self.config.python_enabled:
+            post_scripts.append(self._python_app_module_phase())
         hook = (self.ios.post_build if self.ios else None) or (
             self.macos.post_build if self.macos else None
         )
@@ -259,18 +269,80 @@ class NucleantUIXcodeBuilder:
             target["postBuildScripts"] = post_scripts
         return target
 
-    def _python_build_phases(self) -> list[dict[str, Any]]:
-        """Install the stdlib + site_packages into the bundle (Python layer)."""
-        from ...python.xcode_python_target import install_py_modules_script
+    # ------------------------------------------------------------------
+    # Python (nucleant.toml [python] enabled = true)
+    # ------------------------------------------------------------------
 
+    @property
+    def frameworks_dir(self) -> Path:
+        """``Python.xcframework`` (the CLI installs it) and the xcframeworks
+        the project's Python packages ship."""
+        return self.project_dir / "Frameworks"
+
+    def _python_dependencies(self) -> list[dict[str, Any]]:
+        """The Python library, for the whole build.
+
+        The packages that use Python only name it (``-framework Python``);
+        which Python that is, the app target says here. Xcode takes the slice
+        of the platform it builds for, puts it on the framework search path of
+        every target in the build — the packages' too — links it and embeds
+        it in the app.
+
+        The xcframeworks beside it came out of the project's Python packages
+        (``site_packages/<slice>/.frameworks``): the libraries their extension
+        modules load on iOS.
+        """
+        deps: list[dict[str, Any]] = [{"framework": "Frameworks/Python.xcframework"}]
+        if self.frameworks_dir.is_dir():
+            for framework in sorted(self.frameworks_dir.glob("*.xcframework")):
+                if framework.name != "Python.xcframework":
+                    deps.append(
+                        {"framework": f"Frameworks/{framework.name}", "platformFilter": "iOS"}
+                    )
+        return deps
+
+    def _python_sources(self) -> list[dict[str, Any]]:
+        """The Info.plist every extension module's framework is given on iOS
+        (the signing phase fills it in and removes it from the app)."""
+        return [
+            {
+                "path": "Frameworks/dylib-Info-template.plist",
+                "buildPhase": "resources",
+                "destinationFilters": ["iOS"],
+            }
+        ]
+
+    def _python_app_module_phase(self) -> dict[str, Any]:
+        """The project's own Python, installed again on every build, so an
+        edit reaches the app from Xcode's Run too. Its dependencies are what
+        the CLI installed (``site_packages/<slice>``)."""
+        from ...python.xcode_python_target import INSTALL_APP_MODULE_SCRIPT
+
+        return {"name": "Install App Module", "script": INSTALL_APP_MODULE_SCRIPT}
+
+    def _python_build_phases(self) -> list[dict[str, Any]]:
+        """The Python home into the app, then signed: the standard library and
+        the project's packages under ``python/``, and — on iOS, where code is
+        only loaded from frameworks — every extension module moved into a
+        framework of its own."""
+        from ...python.xcode_python_target import (
+            install_py_modules_script,
+            sign_python_binary_script,
+        )
+
+        py_version = self.delegate.py_version
         return [
             {
                 "name": "Install Python modules",
                 "script": install_py_modules_script(
                     uv_python=self.delegate.uv_py_version,
-                    py_version=self.delegate.py_version,
+                    py_version=py_version,
                 ),
-            }
+            },
+            {
+                "name": "Sign Python Binary Modules",
+                "script": sign_python_binary_script(py_version),
+            },
         ]
 
     def build_spec(self) -> dict[str, Any]:
@@ -314,6 +386,13 @@ class NucleantUIXcodeBuilder:
             resources.write_text(package_resources_swift(self.app_target.embedded), encoding="utf-8")
         elif resources.exists():
             resources.unlink()
+        if self.config.python_enabled:
+            from ...python.plist_templates import STDLIB_PLIST_XML
+
+            self.frameworks_dir.mkdir(parents=True, exist_ok=True)
+            (self.frameworks_dir / "dylib-Info-template.plist").write_text(
+                STDLIB_PLIST_XML, encoding="utf-8"
+            )
 
     def _write_spec(self) -> tuple[Path, bool]:
         """Write project.yml; returns (path, whether it changed)."""

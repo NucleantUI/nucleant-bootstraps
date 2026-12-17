@@ -57,7 +57,7 @@ class GradleProjectDelegate(Protocol):
     @property
     def java_path(self) -> str: ...
 
-    # --- Python layer (transferred, disabled until python_enabled) -----------
+    # --- Python layer (only reached when python_enabled) ---------------------
 
     @property
     def py_version(self) -> str: ...
@@ -86,7 +86,7 @@ class XcodeProjectDelegate(Protocol):
 
     def xcode_generate(self, *, spec_path: Path, project_dir: Path) -> None: ...
 
-    # --- Python layer (transferred, disabled until python_enabled) -----------
+    # --- Python layer (only reached when python_enabled) ---------------------
 
     @property
     def py_version(self) -> str: ...

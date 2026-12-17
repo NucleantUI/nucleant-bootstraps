@@ -1,9 +1,18 @@
-"""XcodeGen target pieces for the Python layer (transferred, disabled).
+"""XcodeGen target pieces for an app that bundles Python.
 
 Ported from ksp-bootstraps' ``xcode/project_target.py`` — itself a port of
-PSProject's ``BuildScripts.swift`` — for the day a NucleantUI app embeds
-CPython again. The nucleantui Xcode builder adds the site-packages install
-phase from here only when Python is enabled.
+PSProject's ``BuildScripts.swift``. The nucleantui Xcode builder adds these
+build phases when nucleant.toml has ``[python] enabled = true``.
+
+They put the Python home into the app, a regular prefix::
+
+    python/lib/python3.X/              the standard library
+    python/lib/python3.X/lib-dynload/  its extension modules
+    python/site_packages/              the project's packages
+                                       (macOS: one directory per architecture)
+
+under the app's resources: the bundle itself on iOS, ``Contents/Resources`` on
+macOS.
 """
 from __future__ import annotations
 
@@ -40,28 +49,30 @@ fi
 """
 
 
-_INSTALL_PY_IOS = r"""mkdir -p "$CODESIGNING_FOLDER_PATH/python/lib"
+_INSTALL_PY_IOS = r"""PY_STDLIB="$CODESIGNING_FOLDER_PATH/python/lib/python__PY_MM__"
+mkdir -p "$PY_STDLIB"
 if [ "$EFFECTIVE_PLATFORM_NAME" = "-iphonesimulator" ]; then
     echo "Installing Python modules for iOS Simulator"
     SIM_ARCH=$(uname -m)
-    rsync -au --delete "$PROJECT_DIR/Frameworks/Python.xcframework/lib/python__PY_MM__/" "$CODESIGNING_FOLDER_PATH/python/lib/"
-    rsync -au --delete "$PROJECT_DIR/Frameworks/Python.xcframework/ios-arm64_x86_64-simulator/lib-${SIM_ARCH}/python__PY_MM__/lib-dynload" "$CODESIGNING_FOLDER_PATH/python/lib/"
+    rsync -au --delete "$PROJECT_DIR/Frameworks/Python.xcframework/lib/python__PY_MM__/" "$PY_STDLIB/"
+    rsync -au --delete "$PROJECT_DIR/Frameworks/Python.xcframework/ios-arm64_x86_64-simulator/lib-${SIM_ARCH}/python__PY_MM__/lib-dynload" "$PY_STDLIB/"
     rsync -au --delete "$PROJECT_DIR/site_packages/iphonesimulator/" "$CODESIGNING_FOLDER_PATH/python/site_packages"
 else
     echo "Installing Python modules for iOS Device"
-    rsync -au --delete "$PROJECT_DIR/Frameworks/Python.xcframework/lib/python__PY_MM__/" "$CODESIGNING_FOLDER_PATH/python/lib"
-    rsync -au --delete "$PROJECT_DIR/Frameworks/Python.xcframework/ios-arm64/lib-arm64/python__PY_MM__/lib-dynload" "$CODESIGNING_FOLDER_PATH/python/lib/"
+    rsync -au --delete "$PROJECT_DIR/Frameworks/Python.xcframework/lib/python__PY_MM__/" "$PY_STDLIB/"
+    rsync -au --delete "$PROJECT_DIR/Frameworks/Python.xcframework/ios-arm64/lib-arm64/python__PY_MM__/lib-dynload" "$PY_STDLIB/"
     rsync -au --delete "$PROJECT_DIR/site_packages/iphoneos/" "$CODESIGNING_FOLDER_PATH/python/site_packages"
 fi
 rm -rf "$CODESIGNING_FOLDER_PATH/python/site_packages/bin"
 rm -rf "$CODESIGNING_FOLDER_PATH/python/site_packages/.java"
-rm "$CODESIGNING_FOLDER_PATH/python/site_packages/.lock"
+rm -f "$CODESIGNING_FOLDER_PATH/python/site_packages/.lock"
 #rsync -au --delete "$PROJECT_DIR/app/" "$CODESIGNING_FOLDER_PATH/app"
 """
 
 
-_INSTALL_PY_MACOS = r"""mkdir -p "$BUILT_PRODUCTS_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/python/lib"
-rsync -au --delete "$PROJECT_DIR/Frameworks/Python.xcframework/macos-arm64_x86_64/Python.framework/Versions/__PY_MM__/lib/python__PY_MM__/" "$BUILT_PRODUCTS_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/python/lib/"
+_INSTALL_PY_MACOS = r"""PY_STDLIB="$BUILT_PRODUCTS_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/python/lib/python__PY_MM__"
+mkdir -p "$PY_STDLIB"
+rsync -au --delete "$PROJECT_DIR/Frameworks/Python.xcframework/macos-arm64_x86_64/Python.framework/Versions/__PY_MM__/lib/python__PY_MM__/" "$PY_STDLIB/"
 
 if [ -d "$PROJECT_DIR/site_packages/macos-arm64" ]; then
     mkdir -p "$BUILT_PRODUCTS_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/python/site_packages/arm64"
@@ -177,8 +188,8 @@ _SIGN_PY_IOS_BODY = r"""install_dylib () {
 }
 
 echo "Install standard library extension modules..."
-find "$CODESIGNING_FOLDER_PATH/python/lib/lib-dynload" -name "*.so" | while read FULL_EXT; do
-    install_dylib python/lib/lib-dynload/ "$FULL_EXT"
+find "$CODESIGNING_FOLDER_PATH/python/lib/python__PY_MM__/lib-dynload" -name "*.so" | while read FULL_EXT; do
+    install_dylib python/lib/python__PY_MM__/lib-dynload/ "$FULL_EXT"
 done
 
 echo "Install app package extension modules..."
@@ -201,8 +212,10 @@ find "$BUILT_PRODUCTS_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/python/site_package
 """
 
 
-def _sign_python_binary_script(sub_version: int) -> str:
-    ios_body = _SIGN_PY_IOS_BODY.replace("__SUBVER__", str(sub_version))
+def sign_python_binary_script(py_version: str | None = None) -> str:
+    """Render the signing build phase. ``py_version`` is the bundled
+    runtime's major.minor, as in :func:`install_py_modules_script`."""
+    ios_body = _SIGN_PY_IOS_BODY.replace("__PY_MM__", py_version or f"3.{PY_SUB_VERSION}")
     return f"""set -e
 if [ "$EFFECTIVE_PLATFORM_NAME" = "-iphonesimulator" ] || [ "$EFFECTIVE_PLATFORM_NAME" = "-iphoneos" ]; then
     echo "Installing Python modules for iOS Device/Simulator"
@@ -214,7 +227,7 @@ fi
 """
 
 
-SIGN_PYTHON_BINARY_SCRIPT = _sign_python_binary_script(PY_SUB_VERSION)
+SIGN_PYTHON_BINARY_SCRIPT = sign_python_binary_script()
 
 def create_post_build_pyscript(script: str) -> str:
     return f"""export PATH="$HOME/.local/bin:$PATH"

@@ -11,6 +11,10 @@ each platform through the native project that platform builds from:
 * **apple**: an XcodeGen project for iOS and the macOS ``.app``, compiling the
   app's target with the packages it uses there.
 
+An app can bundle Python (nucleant.toml ``[python] enabled = true``): the
+Gradle and Xcode projects then carry CPython, the project's Python packages,
+and hand the Python library to the Swift build. See the two builders.
+
 The project's ``Package.swift`` is the one place the app's Swift is described.
 ``nucleant init`` writes a starter one; nothing rewrites it. The
 rendering itself is Vulkan on a surface the platform's own view class hosts —
@@ -97,7 +101,7 @@ class NucleantUIBootstrap:
     def build_env(self) -> dict[str, str]:
         return self.swift.env_dict
 
-    # --- Python layer (no-ops until it is enabled) ---------------------------
+    # --- Python layer (no-ops unless the project enables it) -----------------
 
     def install_frameworks(self) -> None:
         """Python.xcframework into project_dist/xcode/Frameworks."""

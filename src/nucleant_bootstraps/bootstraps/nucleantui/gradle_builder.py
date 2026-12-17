@@ -5,9 +5,11 @@ NucleantApplication's ``org.nucleantui.NucleantActivity`` — hosting a
 ``SurfaceView``, plus a SwiftPM package (the Main Swift Package) that Gradle
 cross-compiles for each ABI: app, framework and JNI bridge in one library.
 
-Python is not part of a NucleantUI app for now. The site-packages staging the
-kivy-era bootstrap did is carried over in ``GradleBuildFiles`` and switched on
-only by ``python_enabled``.
+Python is optional (nucleant.toml ``[python] enabled = true``). An app that
+bundles it also gets CPython for Android staged beside the app module
+(``_stage_python``): libpython with the app's native libraries, which is what
+``swift build`` links the Python library from, and the standard library with
+the project's packages as one zip the generated ``MainActivity`` unpacks.
 """
 
 from __future__ import annotations
@@ -78,7 +80,10 @@ class NucleantUIGradleBuilder:
         aar: bool = False,
         extra_gradle_dependencies: list[str] | None = None,
         extra_permissions: list[str] | None = None,
+        python_prefixes: dict[str, Path] | None = None,
     ) -> Path:
+        """``python_prefixes``: with Python enabled, the CPython for Android
+        the CLI installed, as one prefix (``lib/``, ``include/``) per ABI."""
         android = self.android
         delegate = self.delegate
         swift = self.swift
@@ -119,6 +124,11 @@ class NucleantUIGradleBuilder:
         # it, so a first `nucleant android run` needs no separate step.
         write_swift_package(swift.android_package, swift)
 
+        # Python before the Gradle files too: `swift build` links libpython
+        # from where this puts it.
+        if python_enabled:
+            self._stage_python(python_prefixes or {}, delegate.py_version)
+
         GradleBuildFiles.write_app_build_gradle(
             project_dir=self.working_dir,
             app_dir=app_dir,
@@ -158,7 +168,7 @@ class NucleantUIGradleBuilder:
             app_name=self.app_name,
             permissions=merged_perms,
             meta_data=android.meta_data,
-            services=list(android.services) if python_enabled else [],
+            services=[],
             entrypoint=self.config.name,
             presplash_name=presplash_name,
             presplash_type=presplash_type,
@@ -167,29 +177,22 @@ class NucleantUIGradleBuilder:
 
         # NucleantActivity and NucleantSurfaceView ship with NucleantApplication
         # (compiled from its Android/java); only this app's subclass is generated.
-        GradleBuildFiles.write_main_activity(main_dir=main_dir, package_name=self.package_name)
+        # With Python, that subclass also unpacks the Python home.
+        GradleBuildFiles.write_main_activity(
+            main_dir=main_dir,
+            package_name=self.package_name,
+            python_abis=[str(a) for a in self.archs] if python_enabled else None,
+            python_version=delegate.py_version if python_enabled else "3.13",
+        )
 
-        # Services run Python entry points; they come back with the Python layer.
+        # Services run Python entry points in a process of their own, on a
+        # NucleantService that does not exist yet: bundling Python does not
+        # bring them back.
         if android.services:
-            if python_enabled:
-                for svc in android.services:
-                    GradleBuildFiles.write_custom_service(
-                        main_dir=main_dir,
-                        package_name=self.package_name,
-                        service_name=svc.name,
-                        python_version=delegate.py_version,
-                        entrypoint=svc.entrypoint,
-                        foreground=svc.foreground,
-                        start_type=svc.start_type,
-                        notification_title=svc.notification_title,
-                        notification_text=svc.notification_text,
-                        notification_icon=svc.notification_icon,
-                    )
-            else:
-                print(
-                    "[nucleant] [[android.services]] are Python services and the "
-                    "Python layer is off — skipping them."
-                )
+            print(
+                "[nucleant] [[android.services]] are Python services, which a "
+                "Nucleant app cannot run yet — skipping them."
+            )
 
         # The wrapper last, now that the app module exists on disk.
         GradleBuildFiles.write_gradle_wrapper(dist_dir, delegate.java_path)
@@ -200,7 +203,70 @@ class NucleantUIGradleBuilder:
         print(f"  {swift.android_package} — the Main Swift Package, built per ABI by Gradle")
         print("  app/build/generated/jniLibs/<abi> — libNucleantMain.so, the Swift runtime")
         print("    and the vendored native libraries, staged at build time")
+        if python_enabled:
+            print("  python — CPython for Android: libpython per ABI, the standard library")
+            print("  site_packages/<abi> — the project's Python packages")
         return dist_dir
+
+    def _stage_python(self, prefixes: dict[str, Path], py_version: str) -> None:
+        """CPython for Android, out of the prefixes the CLI installed, into
+        ``project_dist/gradle/python`` — what the Gradle build packs:
+
+        * ``lib/<abi>/`` — libpython and the libraries it loads (OpenSSL,
+          SQLite, …). A jniLibs source, and the library search path of that
+          ABI's ``swift build``;
+        * ``lib-dynload/<abi>/`` — the standard library's extension modules;
+        * ``stdlib/`` — the standard library itself, the same for every ABI
+          but for each one's ``_sysconfigdata``.
+
+        Staged once per Python version and set of ABIs; the stamp says which.
+        """
+        from .. import BootstrapError
+
+        abis = [str(a) for a in self.archs]
+        missing = [abi for abi in abis if abi not in prefixes]
+        if missing:
+            raise BootstrapError(
+                "nucleant.toml enables [python], but no CPython for Android was "
+                f"handed over for {', '.join(missing)}. Update nucleant-project: "
+                "it installs CPython and passes it to the bootstrap."
+            )
+
+        python_dir = self.dist_dir / "python"
+        stamp = python_dir / ".staged"
+        wanted = f"{self.delegate.android_py_version} {' '.join(abis)}\n"
+        if stamp.is_file() and stamp.read_text(encoding="utf-8") == wanted:
+            return
+        shutil.rmtree(python_dir, ignore_errors=True)
+
+        library = f"libpython{py_version}.so"
+        for abi in abis:
+            prefix = Path(prefixes[abi])
+            if not (prefix / "lib" / library).is_file():
+                raise BootstrapError(f"No {library} for {abi} under {prefix / 'lib'}")
+
+            lib_dir = python_dir / "lib" / abi
+            lib_dir.mkdir(parents=True)
+            for so_file in sorted((prefix / "lib").glob("lib*.so")):
+                shutil.copy2(so_file, lib_dir / so_file.name)
+
+            dynload_dir = python_dir / "lib-dynload" / abi
+            dynload_dir.mkdir(parents=True)
+            for so_file in sorted((prefix / f"lib/python{py_version}/lib-dynload").glob("*.so")):
+                shutil.copy2(so_file, dynload_dir / so_file.name)
+
+        stdlib = python_dir / "stdlib"
+        _copy_pure_python(Path(prefixes[abis[0]]) / f"lib/python{py_version}", stdlib)
+        # _sysconfigdata / _sysconfig_vars are per ABI (the file names carry
+        # it, so they sit side by side), and the copy above has only the first
+        # one's. Python 3.14 imports them at startup, through ctypes.
+        for abi in abis[1:]:
+            arch_stdlib = Path(prefixes[abi]) / f"lib/python{py_version}"
+            for pattern in ("_sysconfigdata__*", "_sysconfig_vars__*"):
+                for cfg_file in arch_stdlib.glob(pattern):
+                    shutil.copy2(cfg_file, stdlib / cfg_file.name)
+
+        stamp.write_text(wanted, encoding="utf-8")
 
     def _android_root_package(self, swift_env: dict[str, str]) -> RootPackage:
         """The root Package.swift evaluated with Gradle's environment, checked
@@ -277,6 +343,19 @@ class NucleantUIGradleBuilder:
                     else:
                         shutil.copy2(path, target_dir / path.name)
                     print(f"[nucleant] Copied include_file: {path.name} -> {target_dir}")
+
+
+def _copy_pure_python(src: Path, dst: Path) -> None:
+    """The standard library without what an app does not ship: its tests,
+    caches, and the extension modules (staged per ABI on their own)."""
+    skipped = {"lib-dynload", "test", "tests", "__pycache__", "site-packages"}
+    dst.mkdir(parents=True, exist_ok=True)
+    for child in src.iterdir():
+        if child.is_dir():
+            if child.name not in skipped:
+                _copy_pure_python(child, dst / child.name)
+        elif child.suffix not in {".so", ".pyc"}:
+            shutil.copy2(child, dst / child.name)
 
 
 def _merge_unique(base: list[str], extra: list[str]) -> list[str]:

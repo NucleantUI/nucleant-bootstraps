@@ -247,6 +247,208 @@ DEFAULT_ANDROID_MANIFEST_TEMPLATE = """\
 
 
 
+# MainActivity of an app that bundles Python (nucleant.toml [python]). A plain
+# string with __PACKAGE__ / __ABIS__ / __PYTHON__ filled in by
+# write_main_activity, so the Java reads as Java.
+#
+# NucleantActivity knows nothing of Python — it is the building block under
+# every Nucleant app — so the one Python step an Activity has to take is here,
+# in the app's own subclass: make files of the zip, once per install, before
+# the app's Swift starts. It needs nothing from NucleantActivity but
+# startApp, the hook every app's MainActivity overrides anyway.
+_PYTHON_MAIN_ACTIVITY = """\
+package __PACKAGE__;
+
+import android.content.pm.PackageInfo;
+import android.os.Build;
+import android.os.Bundle;
+import android.util.Log;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.Arrays;
+import java.util.List;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+
+import org.nucleantui.AppMain;
+import org.nucleantui.NucleantActivity;
+
+/**
+ * This app's Activity.
+ *
+ * <p>Regenerating the project overwrites this file.
+ *
+ * <p>Everything an Android Nucleant app does at startup — unpacking the Swift
+ * packages' resource bundles, creating the surface, the Choreographer loop,
+ * the lifecycle forwarding — is {@link NucleantActivity}, which ships with
+ * NucleantApplication. This subclass supplies what cannot live there: the
+ * call into the app's own Swift, and the Python the app bundles
+ * (nucleant.toml [python]).
+ *
+ * <p>libpython is one of the app's native libraries: libNucleantMain.so links
+ * it, and it is loaded with it. The rest of Python — the standard library and
+ * the project's packages — is one zip, res/raw/nucleant_python.zip. Python
+ * reads files, so the zip is unpacked here, once per install, into the Python
+ * home under the directory the app is started with:
+ *
+ * <pre>
+ *   python/lib/__PYTHON__/              the standard library
+ *   python/lib/__PYTHON__/lib-dynload/  its extension modules
+ *   python/site_packages/              the project's packages
+ * </pre>
+ *
+ * <p>Starting Python is the app's own Swift: this only puts the files there.
+ */
+public class MainActivity extends NucleantActivity {
+
+    private static final String TAG = "nucleant";
+
+    /** The ABIs the app was built for: the ones the zip has parts for. */
+    private static final List<String> PYTHON_ABIS = Arrays.asList(__ABIS__);
+
+    private Thread pythonUnpack;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        // On a thread of its own, started first: the launch after an install
+        // writes thousands of files, and the surface is created meanwhile.
+        // startApp waits for it.
+        pythonUnpack = new Thread(this::unpackPython, "nucleant-python");
+        pythonUnpack.start();
+        super.onCreate(savedInstanceState);
+    }
+
+    /**
+     * Start the app, once Python's files are there.
+     *
+     * <p>{@code AppMain} is jextract's class for this app's Swift target, so
+     * naming it is only possible from here — NucleantActivity is compiled
+     * without it.
+     */
+    @Override
+    protected int startApp(String appPath) {
+        try {
+            pythonUnpack.join();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return AppMain.nucleantRunMain(appPath);
+    }
+
+    /**
+     * Unpack the Python home, unless this install's is already there.
+     *
+     * <p>The stamp is the app's last update time, which every install and
+     * update moves — a debug install over the last one included — and it is
+     * written last, so a launch killed halfway unpacks again.
+     */
+    private void unpackPython() {
+        File home = new File(getFilesDir(), "python");
+        File stamp = new File(home, ".nucleant-unpacked");
+        String install = installStamp();
+        try {
+            if (install != null && stamp.isFile() && install.equals(
+                    new String(Files.readAllBytes(stamp.toPath()), StandardCharsets.UTF_8))) {
+                return;
+            }
+            deleteTree(home);
+            unpackZip(home, pythonAbi());
+            if (install != null) {
+                Files.write(stamp.toPath(), install.getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (IOException e) {
+            Log.e(TAG, "unpacking Python failed", e);
+        }
+    }
+
+    private String installStamp() {
+        try {
+            PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return Long.toString(info.lastUpdateTime);
+        } catch (Exception e) {
+            Log.e(TAG, "no package info; unpacking Python on every launch", e);
+            return null;
+        }
+    }
+
+    /** The ABI this device runs the app as: its first that the app was built for. */
+    private static String pythonAbi() {
+        for (String abi : Build.SUPPORTED_ABIS) {
+            if (PYTHON_ABIS.contains(abi)) {
+                return abi;
+            }
+        }
+        return PYTHON_ABIS.get(0);
+    }
+
+    /**
+     * The zip holds every ABI the app was built for; a device gets its own.
+     * lib-dynload/&lt;abi&gt;/ goes beside the standard library it belongs to,
+     * site_packages/&lt;abi&gt;/ becomes site_packages/, the rest is as it is.
+     */
+    private void unpackZip(File home, String abi) throws IOException {
+        String dynload = "lib-dynload/" + abi + "/";
+        String packages = "site_packages/" + abi + "/";
+        byte[] buffer = new byte[1 << 16];
+        try (ZipInputStream zip = new ZipInputStream(new BufferedInputStream(
+                getResources().openRawResource(R.raw.nucleant_python), buffer.length))) {
+            ZipEntry entry;
+            while ((entry = zip.getNextEntry()) != null) {
+                String name = entry.getName();
+                if (name.startsWith("lib-dynload/")) {
+                    if (!name.startsWith(dynload)) {
+                        continue;
+                    }
+                    name = "lib/__PYTHON__/lib-dynload/" + name.substring(dynload.length());
+                } else if (name.startsWith("site_packages/")) {
+                    if (!name.startsWith(packages)) {
+                        continue;
+                    }
+                    name = "site_packages/" + name.substring(packages.length());
+                }
+                if (("/" + name + "/").contains("/../")) {
+                    throw new IOException("zip entry leaves the Python home: " + entry.getName());
+                }
+                File out = new File(home, name);
+                if (entry.isDirectory()) {
+                    out.mkdirs();
+                    continue;
+                }
+                File parent = out.getParentFile();
+                if (parent != null) {
+                    parent.mkdirs();
+                }
+                try (OutputStream os = new BufferedOutputStream(
+                        new FileOutputStream(out), buffer.length)) {
+                    int n;
+                    while ((n = zip.read(buffer)) > 0) {
+                        os.write(buffer, 0, n);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void deleteTree(File file) {
+        File[] children = file.listFiles();
+        if (children != null) {
+            for (File child : children) {
+                deleteTree(child);
+            }
+        }
+        file.delete();
+    }
+}
+"""
+
+
 class GradleBuildFiles:
 
     # -------------------------------------------------------------------------
@@ -427,17 +629,25 @@ include(":app")
                 "not load on older devices. Set min_api = 28."
             )
         swift_config = GradleBuildFiles._swift_runtime_config(swift_main)
+        if python_enabled:
+            # Before the `android { }` block, which reads these while it
+            # declares the source sets.
+            swift_config += "\n" + GradleBuildFiles._python_config()
         build_tasks = GradleBuildFiles._swift_runtime_tasks(arch_values)
         build_tasks += GradleBuildFiles._swift_build_tasks(
-            arch_values, swift_main, min_sdk, native_lib_dirs, swift_env
+            arch_values,
+            swift_main,
+            min_sdk,
+            native_lib_dirs,
+            swift_env,
+            python_enabled=python_enabled,
         )
         python_source_sets = ""
         if python_enabled:
-            # The Python layer: CPython stdlib + site-packages staged per ABI
-            # into assets.zip. Transferred from the kivy-era bootstrap; only
-            # reached when nucleant.toml [python] enabled = true *and* the CLI
-            # has Python support switched on.
-            build_tasks += "\n" + GradleBuildFiles._site_packages_tasks(
+            # nucleant.toml [python] enabled = true: libpython with the app's
+            # native libraries, the standard library and the project's packages
+            # as one zip the Activity unpacks (see write_main_activity).
+            build_tasks += "\n" + GradleBuildFiles._python_tasks(
                 arch_list_kts,
                 python_version,
                 byte_compile_python,
@@ -445,7 +655,10 @@ include(":app")
                 app_module,
             )
             python_source_sets = (
-                "\n            assets.srcDir(generatedPythonAssetsDir)"
+                "\n            // Python (nucleant.toml [python]): libpython per ABI, and"
+                "\n            // res/raw/nucleant_python.zip, the Python home."
+                "\n            jniLibs.srcDir(pythonLibsDir)"
+                "\n            res.srcDir(generatedPythonResDir)"
             )
         build_tasks += GradleBuildFiles._post_build_task(post_build, python_enabled)
 
@@ -486,8 +699,14 @@ include(":app")
         min_sdk: int,
         native_lib_dirs: list[Path] | None,
         swift_env: tuple[tuple[str, str], ...] = (),
+        python_enabled: bool = False,
     ) -> str:
         """Cross-compile the Main Swift Package once per ABI and stage the result.
+
+        With Python enabled, each ABI's ``swift build`` is also handed that
+        ABI's Python library (``pythonSwiftArguments``, from
+        ``_python_config``): the packages that link Python name the library,
+        and only the build knows where this app's copy of it is.
 
         Three things end up in the build:
 
@@ -519,6 +738,12 @@ include(":app")
         )
         extra_env = "\n".join(
             f'        environment("{k}", "{v}")' for k, v in swift_env
+        )
+        python_args = (
+            "\n        // The Python library of this ABI, for the packages that link it."
+            "\n        args(pythonSwiftArguments(abi))"
+            if python_enabled
+            else ""
         )
 
         return """
@@ -575,7 +800,7 @@ swiftTargets.forEach { (abi, triple) ->
             "--disable-sandbox",
             // Nothing downstream reads the index store; only an editor would.
             "--disable-index-store"
-        )
+        ){python_args}
         environment("SWIFT_ANDROID_ABI", abi)
         // The Nucleant packages decide their platform from this rather than
         // from the triple: Package.swift is evaluated by the *host* toolchain,
@@ -689,7 +914,44 @@ tasks.configureEach {
 // ─────────────────────────────────────────────────────────────────────────────
 """.replace("{swift_main}", swift_main.as_posix()).replace(
             "{entries}", entries
-        ).replace("{vendored}", vendored).replace("{extra_env}", extra_env)
+        ).replace("{vendored}", vendored).replace("{extra_env}", extra_env).replace(
+            "{python_args}", python_args
+        )
+
+    @staticmethod
+    def _python_config() -> str:
+        """Where the Python the app bundles is, and how ``swift build`` gets it.
+
+        nucleant stages CPython for Android beside the app module when it
+        generates the project (``NucleantUIGradleBuilder._stage_python``):
+        ``python/lib/<abi>`` holds libpython and the libraries it loads. That
+        one directory is both a jniLibs source — its layout is jniLibs' own —
+        and the library search path each ABI's ``swift build`` is given.
+        """
+        return """\
+// ── Python ───────────────────────────────────────────────────────────────────
+// nucleant.toml [python] enabled = true. nucleant stages CPython for Android
+// (../python) and the project's packages (../site_packages) when it generates
+// this project; the tasks at the bottom of this file pack them into the app.
+
+/**
+ * libpython and the libraries it loads, one directory per ABI. Packaged with
+ * the app's native libraries, and where `swift build` finds the Python library.
+ */
+val pythonLibsDir = rootProject.file("python/lib")
+
+/** The Python home as one zip, a raw resource: res/raw/nucleant_python.zip. */
+val generatedPythonResDir = layout.buildDirectory.dir("generated/pythonRes").get().asFile
+
+/**
+ * What hands `swift build` the Python library of an ABI. On the command line
+ * because a package that links Python only names the library ("python3.13"):
+ * where this app's copy is, only this build knows, and a package resolved from
+ * a release may not carry a search path of its own.
+ */
+fun pythonSwiftArguments(abi: String): List<String> =
+    listOf("-Xlinker", "-L" + File(pythonLibsDir, abi).absolutePath)
+// ─────────────────────────────────────────────────────────────────────────────"""
 
     @staticmethod
     def _swift_runtime_config(swift_main: Path | None = None) -> str:
@@ -971,7 +1233,7 @@ tasks.configureEach {
         python_deps = ""
         if python_enabled:
             python_deps = (
-                "\n    dependsOn(zipPythonAssets)"
+                "\n    dependsOn(zipPython)"
                 "\n    copySitePackagesNativeLibsTasks.forEach {{ dependsOn(it) }}"
                 '\n    dependsOn("copySitePackagesJava")'
                 '\n    dependsOn("copySitePackagesKotlin")'
@@ -1011,13 +1273,17 @@ tasks.configureEach {{
 // ─────────────────────────────────────────────────────────────────────────────"""
 
     @staticmethod
-    def _site_packages_tasks(
+    def _python_tasks(
         arch_list_kts: str,
         python_version: str,
         byte_compile_default: bool,
         uv_python: str | None = None,
         app_module: str = "",
     ) -> str:
+        """Pack the Python home — standard library, its extension modules and
+        the project's packages — into the zip the Activity unpacks, and bring
+        the Java, Kotlin and native libraries packages ship in their dot
+        directories into the app."""
         kt_bool = str(byte_compile_default).lower()
         # Byte-compile with a uv-managed interpreter pinned to the bundled
         # runtime's version so .pyc magic numbers match; bare python3 would
@@ -1103,69 +1369,79 @@ abstract class OptimizePythonTask : DefaultTask() {{
     }}
 }}
 
-val sitePackagesAbis = listOf({arch_list_kts})
-val stagingDir = layout.buildDirectory.dir("python_assets_staging").get().asFile
-val assetsDir = layout.projectDirectory.dir("src/main/assets")
-val generatedPythonAssetsDir = layout.buildDirectory.dir("generated/python_assets").get().asFile
+val pythonAbis = listOf({arch_list_kts})
+// What nucleant staged for this project (see _python_config above).
+val pythonSourceDir = rootProject.file("python")
+val sitePackagesDir = rootProject.file("site_packages")
+val pythonStagingDir = layout.buildDirectory.dir("python_staging").get().asFile
 
-val stagePythonTasks = sitePackagesAbis.map {{ abi ->
-    tasks.register<Copy>("stagePython_${{abi}}") {{
-        group = "python"
-
-        val sitePackDir = layout.projectDirectory.dir("../site_packages/$abi")
-        from(sitePackDir) {{
-            exclude(".libs/**", ".java/**", ".kotlin/**", ".gradle/**")
-            into("site-packages/$abi")
-        }}
-
-        from(assetsDir.dir("python{python_version}")) {{
-            into("python{python_version}")
-        }}
-
-        from(assetsDir.dir("lib-dynload")) {{
-            into("lib-dynload")
-        }}
-
-        into(stagingDir)
-    }}
-}}
-
-val optimizeStagedTasks = sitePackagesAbis.map {{ abi ->
-    tasks.register<OptimizePythonTask>("optimizeStaged_${{abi}}") {{
-        group = "python"
-        dependsOn("stagePython_${{abi}}")
-
-        val isCmdLineForced = project.hasProperty("forceCompile")
-        val isReleaseBuild = gradle.startParameter.taskNames.any {{
-            it.contains("Release", ignoreCase = true)
-        }}
-        val androidExt = project.extensions.getByType(com.android.build.gradle.BaseExtension::class.java)
-
-        shouldCompile.set(isReleaseBuild || isCmdLineForced || {kt_bool})
-        targetPath.set(stagingDir.absolutePath)
-        ndkDir.set(androidExt.ndkDirectory.absolutePath)
-        protectedPackage.set("{app_module}")
-    }}
-}}
-
-val zipPythonAssets = tasks.register<Zip>("zipPythonAssets") {{
+// The Python home, laid out as the Activity unpacks it, with the parts that
+// differ per ABI still under their ABI:
+//   lib/python{python_version}/      the standard library
+//   lib-dynload/<abi>/     its extension modules
+//   site_packages/<abi>/   the project's packages
+// A Sync, so a module that left the project leaves the app too.
+val stagePython = tasks.register<Sync>("stagePython") {{
     group = "python"
-    dependsOn(optimizeStagedTasks)
+    description = "Stage the standard library and the project's packages"
 
-    archiveFileName.set("assets.zip")
-    destinationDirectory.set(generatedPythonAssetsDir)
-
-    from(stagingDir) {{
-        include("**/*")
+    from(File(pythonSourceDir, "stdlib")) {{
+        into("lib/python{python_version}")
     }}
+    pythonAbis.forEach {{ abi ->
+        from(File(pythonSourceDir, "lib-dynload/$abi")) {{
+            into("lib-dynload/$abi")
+        }}
+        from(File(sitePackagesDir, abi)) {{
+            exclude(".libs/**", ".java/**", ".kotlin/**", ".gradle/**")
+            into("site_packages/$abi")
+        }}
+    }}
+    into(pythonStagingDir)
+}}
+
+val optimizePython = tasks.register<OptimizePythonTask>("optimizePython") {{
+    group = "python"
+    description = "Byte-compile and strip the staged Python"
+    dependsOn(stagePython)
+
+    val isCmdLineForced = project.hasProperty("forceCompile")
+    val isReleaseBuild = gradle.startParameter.taskNames.any {{
+        it.contains("Release", ignoreCase = true)
+    }}
+    val androidExt = project.extensions.getByType(com.android.build.gradle.BaseExtension::class.java)
+
+    shouldCompile.set(isReleaseBuild || isCmdLineForced || {kt_bool})
+    targetPath.set(pythonStagingDir.absolutePath)
+    ndkDir.set(androidExt.ndkDirectory.absolutePath)
+    protectedPackage.set("{app_module}")
+}}
+
+// One zip rather than thousands of small files: it is unpacked once per
+// install, not copied out of the APK on every launch. A raw resource and not
+// an asset, because NucleantActivity copies every asset beside the app's files
+// at each start, and this one is for the generated MainActivity alone.
+val zipPython = tasks.register<Zip>("zipPython") {{
+    group = "python"
+    description = "Pack the Python home into res/raw/nucleant_python.zip"
+    dependsOn(optimizePython)
+
+    archiveFileName.set("nucleant_python.zip")
+    destinationDirectory.set(File(generatedPythonResDir, "raw"))
+
+    from(pythonStagingDir)
 
     entryCompression = ZipEntryCompression.DEFLATED
+    // The same content gives the same zip, so an unchanged Python does not
+    // make every build repackage the resources.
+    isPreserveFileTimestamps = false
+    isReproducibleFileOrder = true
 }}
 
 tasks.register<Copy>("copySitePackagesJava") {{
     group = "python"
     description = "Copy .java sources from site-packages into the app java source set"
-    val srcDir = sitePackagesAbis.map {{ layout.projectDirectory.dir("../site_packages/$it/.java").asFile }}.firstOrNull {{ it.exists() }}
+    val srcDir = pythonAbis.map {{ File(sitePackagesDir, "$it/.java") }}.firstOrNull {{ it.exists() }}
     if (srcDir != null) {{
         from(srcDir)
         into("src/main/java")
@@ -1175,18 +1451,18 @@ tasks.register<Copy>("copySitePackagesJava") {{
 tasks.register<Copy>("copySitePackagesKotlin") {{
     group = "python"
     description = "Copy .kotlin sources from site-packages into the app kotlin source set"
-    val srcDir = sitePackagesAbis.map {{ layout.projectDirectory.dir("../site_packages/$it/.kotlin").asFile }}.firstOrNull {{ it.exists() }}
+    val srcDir = pythonAbis.map {{ File(sitePackagesDir, "$it/.kotlin") }}.firstOrNull {{ it.exists() }}
     if (srcDir != null) {{
         from(srcDir)
         into("src/main/kotlin")
     }}
 }}
 
-val copySitePackagesNativeLibsTasks = sitePackagesAbis.map {{ abi ->
+val copySitePackagesNativeLibsTasks = pythonAbis.map {{ abi ->
     tasks.register<Copy>("copySitePackagesNativeLibs_${{abi}}") {{
         group = "python"
         description = "Copy .libs/$abi native libraries into jniLibs/$abi"
-        val srcPath = layout.projectDirectory.dir("../site_packages/$abi/.libs/$abi").asFile.absolutePath
+        val srcPath = File(sitePackagesDir, "$abi/.libs/$abi").absolutePath
         onlyIf {{ File(srcPath).exists() }}
         from(srcPath) {{
             include("*.so")
@@ -1196,15 +1472,17 @@ val copySitePackagesNativeLibsTasks = sitePackagesAbis.map {{ abi ->
 }}
 
 tasks.named("preBuild") {{
-    dependsOn(zipPythonAssets)
+    dependsOn(zipPython)
     copySitePackagesNativeLibsTasks.forEach {{ dependsOn(it) }}
     dependsOn("copySitePackagesJava")
     dependsOn("copySitePackagesKotlin")
 }}
 
+// What reads the app's resources reads the zip: AGP's merge/package/process
+// tasks of every variant.
 tasks.configureEach {{
-    if (name.contains("Assets") && name != "zipPythonAssets") {{
-        dependsOn(zipPythonAssets)
+    if (name.endsWith("Resources") || name.endsWith("SourceSetPaths")) {{
+        dependsOn(zipPython)
     }}
 }}
 """
@@ -1319,9 +1597,14 @@ tasks.configureEach {{
     def write_main_activity(
         main_dir: Path,
         package_name: str,
-        python_module: str = "",
+        python_abis: list[str] | None = None,
+        python_version: str = "3.13",
     ) -> None:
         """The app's Activity.
+
+        ``python_abis``: the app bundles Python (nucleant.toml ``[python]``),
+        built for these ABIs. The Activity then also unpacks the Python home
+        before it starts the app — see ``_PYTHON_MAIN_ACTIVITY``.
 
         Generated into the app rather than inherited from a prebuilt AAR: it
         carries the app's own package name, and it is the half an app author is
@@ -1350,6 +1633,15 @@ tasks.configureEach {{
             leftover = java_dir / stale
             if leftover.is_file():
                 leftover.unlink()
+
+        if python_abis:
+            (java_dir / "MainActivity.java").write_text(
+                _PYTHON_MAIN_ACTIVITY.replace("__PACKAGE__", package_name)
+                .replace("__ABIS__", ", ".join(f'"{abi}"' for abi in python_abis))
+                .replace("__PYTHON__", f"python{python_version}"),
+                encoding="utf-8",
+            )
+            return
 
         (java_dir / "MainActivity.java").write_text(f"""\
 package {package_name};

@@ -53,6 +53,23 @@ src/nucleant_bootstraps/
 
 ## The Python layer
 
-Embedded CPython (site-packages per ABI/slice, the stdlib, Python services) is
-carried over from ksp-bootstraps but **off**: it is only reached when the
-config reports `python_enabled`, which NucleantProject does not do yet.
+A NucleantUI app is pure Swift unless its `nucleant.toml` has
+`[python] enabled = true`. Then the config reports `python_enabled` and the
+generated projects bundle CPython, carried over from ksp-bootstraps:
+
+- **android** — CPython for Android is staged in `project_dist/gradle/python`.
+  libpython is packaged with the app's native libraries, and each ABI's
+  `swift build` is given it (`-Xlinker -L…`) for the packages that link
+  Python. The standard library and the project's packages
+  (`project_dist/gradle/site_packages/<abi>`) are packed into one zip, which
+  the generated `MainActivity` unpacks once per install.
+- **apple** — the app target links and embeds `Frameworks/Python.xcframework`,
+  which is the Python library for every package in the build, and its build
+  phases copy the standard library and the project's packages into the app and
+  sign them.
+
+In the app, on every platform, the Python home is `python/`:
+`python/lib/python3.X` is the standard library and `python/site_packages` the
+project's packages. Starting Python is the app's own Swift.
+
+The CLI installs CPython and the packages; a bootstrap only places them.
